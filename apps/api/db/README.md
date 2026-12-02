@@ -1,20 +1,20 @@
-# Database
+# Supabase database
 
-The initial PostgreSQL schema is in `migrations/001_initial_schema.sql`. It supports the first-version workflow:
+Supabase creates a PostgreSQL database when the project is created. The initial schema in `migrations/001_initial_schema.sql` adds the app's tables and access rules to that database.
 
-1. A manager creates a workplace and saves its name, timezone, and GPS coordinates.
-2. The manager adds employees to that workplace.
-3. Employees clock in and out; each attendance record belongs to an employee and workplace.
-4. The manager dashboard can query records by workplace and clock-in time.
+## First-version flow
 
-The workplace pin stores latitude and longitude to six decimal places. The allowed attendance radius defaults to 50 meters. The API must calculate the distance from the employee's GPS coordinates to the workplace pin and reject a clock-in or clock-out outside that radius. Store the calculated distance with each punch; do not trust a distance supplied by the client. The database validates coordinate ranges, but does not calculate the geofence distance.
+1. A signed-in manager creates one workplace with its GPS coordinates.
+2. The manager adds employees with their names, employee numbers, and email addresses.
+3. While setting up the workplace, the manager chooses the permitted attendance radius. The manager can change that radius later.
+4. An employee signs up with the same email address and confirms it. The app calls `link_employee_account()` to link that Auth account to the employee record.
+5. The employee calls `clock_in(latitude, longitude)` and `clock_out(latitude, longitude)`. The database calculates the distance to the workplace pin, rejects punches outside the manager-configured radius, and stores the server timestamp and calculated distance.
+6. Row Level Security lets managers view their workplace's employees and attendance; employees see their own records.
 
-Attendance records store the employee's GPS coordinates for both punches. The API should request location permission and send coordinates for each clock action. Timestamps use `TIMESTAMPTZ`; write UTC instants and use the workplace timezone when displaying them.
+The application must use Supabase Auth and call the clock functions through the signed-in Supabase client. Direct attendance table inserts and updates are not granted. GPS coordinates are still supplied by the device/browser and are not cryptographic proof of physical location.
 
-To apply the initial migration to an existing PostgreSQL database:
+## Apply to Supabase
 
-```powershell
-psql $env:DATABASE_URL -v ON_ERROR_STOP=1 -f apps/api/db/migrations/001_initial_schema.sql
-```
+Run this initial migration once in the target project's Supabase Dashboard **SQL Editor**. It creates tables in the existing Supabase PostgreSQL database; it does not create a new Supabase project or database server.
 
-This migration is intended to run once on a new database. The API does not yet include a database connection or migration runner.
+The API currently has no database connection or migration runner. Do not apply this initial migration a second time; it creates the objects without `IF NOT EXISTS`.
