@@ -10,7 +10,13 @@ type AuthDestination =
   | { status: 'checking' }
   | { status: 'signed-out' }
   | { status: 'manager-setup'; email: string; userId: string }
-  | { status: 'manager-dashboard'; email: string; workplaceName: string }
+  | {
+      status: 'manager-dashboard'
+      email: string
+      workplaceId: string
+      workplaceName: string
+      timeZone: string
+    }
   | { status: 'employee'; email: string; workplaceName: string }
   | { status: 'error'; message: string }
 
@@ -32,7 +38,7 @@ async function resolveAuthDestination(user: {
 
   const { data: managedWorkplace, error: workplaceError } = await supabase
     .from('workplaces')
-    .select('name')
+    .select('id, name, time_zone')
     .eq('manager_user_id', user.id)
     .maybeSingle()
 
@@ -42,7 +48,9 @@ async function resolveAuthDestination(user: {
     return {
       status: 'manager-dashboard',
       email: user.email ?? '',
+      workplaceId: managedWorkplace.id,
       workplaceName: managedWorkplace.name,
+      timeZone: managedWorkplace.time_zone,
     }
   }
 
@@ -235,11 +243,13 @@ function App() {
         userId={destination.userId}
         onSignOut={handleSignOut}
         signingOut={isSigningOut}
-        onComplete={(workplaceName) =>
+        onComplete={(workplace) =>
           setDestination({
             status: 'manager-dashboard',
             email: destination.email,
-            workplaceName,
+            workplaceId: workplace.id,
+            workplaceName: workplace.name,
+            timeZone: workplace.timeZone,
           })
         }
       />
@@ -248,13 +258,13 @@ function App() {
 
   if (destination.status === 'manager-dashboard') {
     return (
-      <RouteScreen
+      <ManagerDashboard
         email={destination.email}
+        workplaceId={destination.workplaceId}
+        workplaceName={destination.workplaceName}
+        timeZone={destination.timeZone}
         onSignOut={handleSignOut}
         signingOut={isSigningOut}
-        eyebrow="MANAGER WORKSPACE"
-        title={`Welcome to ${destination.workplaceName}`}
-        description="Your workplace is set up. The attendance dashboard is the next part we’re building."
       />
     )
   }
@@ -620,6 +630,686 @@ function App() {
   )
 }
 
+type DashboardEmployee = {
+  id: string
+  employee_number: string
+  first_name: string
+  last_name: string
+  employment_status: string
+}
+
+type DashboardAttendance = {
+  id: string
+  employee_id: string
+  workplace_id: string
+  clock_in_at: string
+  clock_out_at: string | null
+}
+
+type DashboardFilter = 'all' | 'onsite' | 'completed'
+
+type ManagerDashboardProps = {
+  email: string
+  workplaceId: string
+  workplaceName: string
+  timeZone: string
+  onSignOut: () => void
+  signingOut: boolean
+}
+
+function getZonedDateParts(date: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+
+  return {
+    year: Number(parts.find((part) => part.type === 'year')?.value),
+    month: Number(parts.find((part) => part.type === 'month')?.value),
+    day: Number(parts.find((part) => part.type === 'day')?.value),
+  }
+}
+
+function getZonedMidnightUtc(year: number, month: number, day: number, timeZone: string) {
+  const targetUtc = Date.UTC(year, month - 1, day)
+  let timestamp = targetUtc
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  })
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const parts = formatter.formatToParts(new Date(timestamp))
+    const value = (type: string) =>
+      Number(parts.find((part) => part.type === type)?.value)
+    const representedUtc = Date.UTC(
+      value('year'),
+      value('month') - 1,
+      value('day'),
+      value('hour'),
+      value('minute'),
+      value('second'),
+    )
+    const adjustment = targetUtc - representedUtc
+    timestamp += adjustment
+    if (adjustment === 0) break
+  }
+
+  return new Date(timestamp)
+}
+
+function getZonedDayBounds(timeZone: string) {
+  const today = getZonedDateParts(new Date(), timeZone)
+  const tomorrow = new Date(Date.UTC(today.year, today.month - 1, today.day + 1))
+
+  return {
+    start: getZonedMidnightUtc(today.year, today.month, today.day, timeZone),
+    end: getZonedMidnightUtc(
+      tomorrow.getUTCFullYear(),
+      tomorrow.getUTCMonth() + 1,
+      tomorrow.getUTCDate(),
+      timeZone,
+    ),
+  }
+}
+
+function ManagerDashboard({
+  email,
+  workplaceId,
+  workplaceName,
+  timeZone,
+  onSignOut,
+  signingOut,
+}: ManagerDashboardProps) {
+  const [employees, setEmployees] = useState<DashboardEmployee[]>([])
+  const [attendance, setAttendance] = useState<DashboardAttendance[]>([])
+  const [todayAttendance, setTodayAttendance] = useState<DashboardAttendance[]>([])
+  const [todayDate, setTodayDate] = useState<Date | null>(null)
+  const [isLoading, setIsLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const [filter, setFilter] = useState<DashboardFilter>('all')
+  const [search, setSearch] = useState('')
+  const [refreshKey, setRefreshKey] = useState(0)
+  const [showEmployeeForm, setShowEmployeeForm] = useState(false)
+  const [employeeNumber, setEmployeeNumber] = useState('')
+  const [employeeFirstName, setEmployeeFirstName] = useState('')
+  const [employeeLastName, setEmployeeLastName] = useState('')
+  const [employeeEmail, setEmployeeEmail] = useState('')
+  const [employeePhone, setEmployeePhone] = useState('')
+  const [employeeFeedback, setEmployeeFeedback] = useState<Feedback>(null)
+  const [isSavingEmployee, setIsSavingEmployee] = useState(false)
+
+  useEffect(() => {
+    let active = true
+
+    async function loadDashboard() {
+      if (!supabase) {
+        setLoadError('Supabase is not configured. Check the local environment settings.')
+        setIsLoading(false)
+        return
+      }
+
+      setIsLoading(true)
+      setLoadError('')
+      try {
+        const { start, end } = getZonedDayBounds(timeZone)
+        const [employeeResult, todayResult, openResult] = await Promise.all([
+          supabase
+            .from('employees')
+            .select('id, employee_number, first_name, last_name, employment_status')
+            .eq('workplace_id', workplaceId)
+            .order('first_name')
+            .order('last_name'),
+          supabase
+            .from('attendance_records')
+            .select('id, employee_id, workplace_id, clock_in_at, clock_out_at')
+            .eq('workplace_id', workplaceId)
+            .gte('clock_in_at', start.toISOString())
+            .lt('clock_in_at', end.toISOString())
+            .order('clock_in_at', { ascending: false }),
+          supabase
+            .from('attendance_records')
+            .select('id, employee_id, workplace_id, clock_in_at, clock_out_at')
+            .eq('workplace_id', workplaceId)
+            .is('clock_out_at', null)
+            .order('clock_in_at', { ascending: false }),
+        ])
+
+        if (employeeResult.error) throw employeeResult.error
+        if (todayResult.error) throw todayResult.error
+        if (openResult.error) throw openResult.error
+        if (!active) return
+
+        const records = new Map<string, DashboardAttendance>()
+        for (const record of [...(todayResult.data ?? []), ...(openResult.data ?? [])]) {
+          records.set(record.id, record)
+        }
+
+        setEmployees(employeeResult.data ?? [])
+        setTodayAttendance(todayResult.data ?? [])
+        setAttendance(
+          [...records.values()].sort(
+            (first, second) =>
+              new Date(second.clock_in_at).getTime() -
+              new Date(first.clock_in_at).getTime(),
+          ),
+        )
+      } catch (error) {
+        if (active) {
+          setLoadError(
+            error instanceof Error
+              ? error.message
+              : 'We could not load your attendance data. Please try again.',
+          )
+        }
+      } finally {
+        if (active) {
+          setTodayDate(new Date())
+          setIsLoading(false)
+        }
+      }
+    }
+
+    void loadDashboard()
+    return () => {
+      active = false
+    }
+  }, [refreshKey, timeZone, workplaceId])
+
+  async function addEmployee(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setEmployeeFeedback(null)
+
+    if (!supabase) {
+      setEmployeeFeedback({
+        kind: 'error',
+        message: 'Supabase is not configured. Check the local environment settings.',
+      })
+      return
+    }
+
+    setIsSavingEmployee(true)
+    try {
+      const { error } = await supabase.from('employees').insert({
+        workplace_id: workplaceId,
+        employee_number: employeeNumber.trim(),
+        first_name: employeeFirstName.trim(),
+        last_name: employeeLastName.trim(),
+        email: employeeEmail.trim().toLowerCase(),
+        phone: employeePhone.trim() || null,
+        employment_status: 'active',
+      })
+
+      if (error) {
+        if (error.code === '23505') {
+          throw new Error('That employee number or email is already in use.')
+        }
+        throw error
+      }
+
+      setEmployeeNumber('')
+      setEmployeeFirstName('')
+      setEmployeeLastName('')
+      setEmployeeEmail('')
+      setEmployeePhone('')
+      setEmployeeFeedback(null)
+      setShowEmployeeForm(false)
+      setRefreshKey((key) => key + 1)
+    } catch (error) {
+      setEmployeeFeedback({
+        kind: 'error',
+        message:
+          error instanceof Error
+            ? error.message
+            : 'We could not add this employee. Please try again.',
+      })
+    } finally {
+      setIsSavingEmployee(false)
+    }
+  }
+
+  const activeEmployees = employees.filter(
+    (employee) => employee.employment_status === 'active',
+  )
+  const onSiteCount = attendance.filter((record) => !record.clock_out_at).length
+  const checkedOutCount = todayAttendance.filter((record) => record.clock_out_at).length
+  const employeeById = new Map(employees.map((employee) => [employee.id, employee]))
+  const visibleAttendance = attendance.filter((record) => {
+    if (filter === 'onsite' && record.clock_out_at) return false
+    if (filter === 'completed' && !record.clock_out_at) return false
+
+    const employee = employeeById.get(record.employee_id)
+    const query = search.trim().toLowerCase()
+    return (
+      !query ||
+      `${employee?.first_name ?? ''} ${employee?.last_name ?? ''} ${employee?.employee_number ?? ''}`
+        .toLowerCase()
+        .includes(query)
+    )
+  })
+  const initials = email
+    .split('@')[0]
+    .split(/[._-]/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase())
+    .join('')
+  const dateLabel = todayDate
+    ? new Intl.DateTimeFormat(undefined, {
+        timeZone,
+        weekday: 'long',
+        month: 'long',
+        day: 'numeric',
+        year: 'numeric',
+      }).format(todayDate)
+    : ''
+  const filterOptions: { id: DashboardFilter; label: string; count: number }[] = [
+    { id: 'all', label: 'All activity', count: attendance.length },
+    { id: 'onsite', label: 'On site', count: onSiteCount },
+    { id: 'completed', label: 'Checked out', count: checkedOutCount },
+  ]
+
+  function formatTime(value: string | null) {
+    if (!value) return '—'
+    return new Intl.DateTimeFormat(undefined, {
+      timeZone,
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(new Date(value))
+  }
+
+  function openEmployeeForm() {
+    setEmployeeFeedback(null)
+    setShowEmployeeForm(true)
+  }
+
+  return (
+    <main className="dashboard-shell">
+      <aside className="dashboard-sidebar">
+        <a className="brand dashboard-brand" href="/" aria-label="AttendSys home">
+          <span className="brand-mark">
+            <img src={appIcon} alt="" />
+          </span>
+          <span className="brand-name">Attend<span>Sys</span></span>
+        </a>
+
+        <div className="sidebar-section-label">WORKSPACE</div>
+        <nav className="dashboard-nav" aria-label="Main navigation">
+          <button className="dashboard-nav-item selected" type="button" aria-current="page">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="m3 9 7-6 7 6v7a1 1 0 0 1-1 1h-4v-5H8v5H4a1 1 0 0 1-1-1V9Z" />
+            </svg>
+            Dashboard
+          </button>
+          <button
+            className="dashboard-nav-item"
+            onClick={openEmployeeForm}
+            type="button"
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <circle cx="7" cy="7" r="3" />
+              <path d="M2.5 17v-1.5A4.5 4.5 0 0 1 7 11h1a4.5 4.5 0 0 1 4.5 4.5V17M14 6h4m-2-2v4" />
+            </svg>
+            Add employees
+          </button>
+          <button
+            className="dashboard-nav-item"
+            onClick={() => document.getElementById('attendance-panel')?.scrollIntoView({ behavior: 'smooth' })}
+            type="button"
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" />
+              <path d="M10 6v4l2.5 1.5" />
+            </svg>
+            Attendance
+          </button>
+        </nav>
+
+        <div className="sidebar-workplace-card">
+          <span className="sidebar-card-label">YOUR WORKPLACE</span>
+          <strong>{workplaceName}</strong>
+          <span className="workplace-live"><i /> Attendance is ready</span>
+        </div>
+
+        <div className="sidebar-user">
+          <span className="user-avatar">{initials || 'M'}</span>
+          <span className="sidebar-user-info">
+            <strong>Manager</strong>
+            <small>{email}</small>
+          </span>
+          <button
+            aria-label="Sign out"
+            className="sidebar-signout"
+            disabled={signingOut}
+            onClick={onSignOut}
+            title="Sign out"
+            type="button"
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M8 3H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h4m4-3 4-4-4-4m4 4H8" />
+            </svg>
+          </button>
+        </div>
+      </aside>
+
+      <section className="dashboard-main">
+        <header className="dashboard-topbar">
+          <div className="dashboard-heading">
+            <span className="dashboard-date">{dateLabel}</span>
+            <h1>Welcome to {workplaceName} <span aria-hidden="true">👋</span></h1>
+            <p>Here’s what’s happening with your team today.</p>
+          </div>
+          <div className="dashboard-top-actions">
+            <span className="dashboard-live"><i /> Attendance overview</span>
+            <button className="dashboard-primary-button" onClick={openEmployeeForm} type="button">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M10 4v12M4 10h12" />
+              </svg>
+              Add employee
+            </button>
+          </div>
+        </header>
+
+        <section className="dashboard-stats" aria-label="Today's attendance summary">
+          <article className="dashboard-stat-card">
+            <span className="stat-icon stat-icon-blue">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <circle cx="7" cy="7" r="3" />
+                <path d="M2 17v-1a5 5 0 0 1 10 0v1m2-8a3 3 0 1 0 0-6m1 9a4 4 0 0 1 3 4v1" />
+              </svg>
+            </span>
+            <span className="stat-label">Active employees</span>
+            <strong>{isLoading ? '—' : activeEmployees.length}</strong>
+            <small>On your workplace team</small>
+          </article>
+          <article className="dashboard-stat-card">
+            <span className="stat-icon stat-icon-green">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M16 8.3c0 4.2-6 9-6 9s-6-4.8-6-9a6 6 0 1 1 12 0Z" />
+                <circle cx="10" cy="8" r="2" />
+              </svg>
+            </span>
+            <span className="stat-label">On site now</span>
+            <strong>{isLoading ? '—' : onSiteCount}</strong>
+            <small>Currently checked in</small>
+          </article>
+          <article className="dashboard-stat-card">
+            <span className="stat-icon stat-icon-violet">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M10 3v7l4 2m3-2a7 7 0 1 1-2-5" />
+                <path d="M14 3h3v3" />
+              </svg>
+            </span>
+            <span className="stat-label">Checked in today</span>
+            <strong>{isLoading ? '—' : todayAttendance.length}</strong>
+            <small>Attendance sessions started</small>
+          </article>
+          <article className="dashboard-stat-card">
+            <span className="stat-icon stat-icon-orange">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M10 3v7l4 2m3-2a7 7 0 1 1-2-5" />
+                <path d="m7 13 2 2 4-5" />
+              </svg>
+            </span>
+            <span className="stat-label">Checked out today</span>
+            <strong>{isLoading ? '—' : checkedOutCount}</strong>
+            <small>Completed attendance sessions</small>
+          </article>
+        </section>
+
+        <section className="dashboard-attendance-card" id="attendance-panel">
+          <div className="attendance-card-heading">
+            <div>
+              <span className="panel-kicker">TEAM ACTIVITY</span>
+              <h2>Attendance activity</h2>
+              <p>Check-in and check-out activity for {dateLabel}.</p>
+            </div>
+            <button
+              className="refresh-button"
+              disabled={isLoading}
+              onClick={() => setRefreshKey((key) => key + 1)}
+              type="button"
+            >
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M16 8a6 6 0 0 0-10-3L4 7m0-4v4h4m-4 5a6 6 0 0 0 10 3l2-2m0 4v-4h-4" />
+              </svg>
+              Refresh
+            </button>
+          </div>
+
+          <div className="attendance-toolbar">
+            <div className="attendance-filters" aria-label="Filter attendance">
+              {filterOptions.map((option) => (
+                <button
+                  aria-pressed={filter === option.id}
+                  className={filter === option.id ? 'active' : ''}
+                  key={option.id}
+                  onClick={() => setFilter(option.id)}
+                  type="button"
+                >
+                  {option.label}
+                  <span>{option.count}</span>
+                </button>
+              ))}
+            </div>
+            <label className="attendance-search">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <circle cx="8.5" cy="8.5" r="5.5" />
+                <path d="m13 13 4 4" />
+              </svg>
+              <input
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Search employees..."
+                type="search"
+                value={search}
+              />
+            </label>
+          </div>
+
+          {loadError && (
+            <div className="dashboard-load-error" role="alert">
+              <span>{loadError}</span>
+              <button onClick={() => setRefreshKey((key) => key + 1)} type="button">
+                Try again
+              </button>
+            </div>
+          )}
+
+          <div className="attendance-table-wrap">
+            <table className="attendance-table">
+              <thead>
+                <tr>
+                  <th scope="col">EMPLOYEE</th>
+                  <th scope="col">CHECK IN</th>
+                  <th scope="col">CHECK OUT</th>
+                  <th scope="col">STATUS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleAttendance.map((record) => {
+                  const employee = employeeById.get(record.employee_id)
+                  const firstName = employee?.first_name ?? 'Unknown'
+                  const lastName = employee?.last_name ?? 'employee'
+                  const employeeInitials = `${firstName[0] ?? '?'}${lastName[0] ?? ''}`.toUpperCase()
+                  const isOnSite = !record.clock_out_at
+                  return (
+                    <tr key={record.id}>
+                      <td>
+                        <div className="employee-cell">
+                          <span className="employee-avatar">{employeeInitials}</span>
+                          <span className="employee-name">
+                            <strong>{firstName} {lastName}</strong>
+                            <small>{employee?.employee_number ?? 'Employee record unavailable'}</small>
+                          </span>
+                        </div>
+                      </td>
+                      <td>{formatTime(record.clock_in_at)}</td>
+                      <td>{formatTime(record.clock_out_at)}</td>
+                      <td>
+                        <span className={`attendance-status ${isOnSite ? 'status-onsite' : 'status-complete'}`}>
+                          <i />
+                          {isOnSite ? 'On site' : 'Checked out'}
+                        </span>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+
+            {!isLoading && !loadError && visibleAttendance.length === 0 && (
+              <div className="attendance-empty">
+                <span className="attendance-empty-icon">
+                  <img src={appIcon} alt="" />
+                </span>
+                <h3>
+                  {search
+                    ? 'No matching attendance'
+                    : employees.length === 0
+                      ? 'Ready to add your first employee?'
+                      : filter === 'onsite'
+                        ? 'No one is checked in right now'
+                        : 'No attendance activity yet'}
+                </h3>
+                <p>
+                  {search
+                    ? 'Try another name or employee number.'
+                    : employees.length === 0
+                      ? 'Add your team to start recording workplace check-ins and check-outs.'
+                      : 'Employee check-ins and check-outs will appear here as they happen.'}
+                </p>
+                {employees.length === 0 && !search && (
+                  <button className="dashboard-primary-button" onClick={openEmployeeForm} type="button">
+                    <svg viewBox="0 0 20 20" aria-hidden="true">
+                      <path d="M10 4v12M4 10h12" />
+                    </svg>
+                    Add your first employee
+                  </button>
+                )}
+              </div>
+            )}
+
+            {isLoading && (
+              <div className="attendance-loading" role="status">
+                <span className="route-loader" />
+                Loading attendance...
+              </div>
+            )}
+          </div>
+        </section>
+
+        <footer className="dashboard-footer">
+          <span>© {currentYear} AttendSys</span>
+          <span>Showing workplace attendance in {timeZone}</span>
+        </footer>
+      </section>
+
+      {showEmployeeForm && (
+        <div
+          className="employee-dialog-backdrop"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setShowEmployeeForm(false)
+          }}
+        >
+          <section
+            aria-labelledby="employee-dialog-title"
+            aria-modal="true"
+            className="employee-dialog"
+            role="dialog"
+          >
+            <button
+              aria-label="Close"
+              className="employee-dialog-close"
+              onClick={() => setShowEmployeeForm(false)}
+              type="button"
+            >
+              ×
+            </button>
+            <span className="panel-kicker">BUILD YOUR TEAM</span>
+            <h2 id="employee-dialog-title">Add an employee</h2>
+            <p>Enter their details. They can sign up using this email address to access attendance.</p>
+            <form className="employee-form" onSubmit={addEmployee}>
+              <label htmlFor="employee-number">Employee number</label>
+              <input
+                autoComplete="off"
+                id="employee-number"
+                onChange={(event) => setEmployeeNumber(event.target.value)}
+                required
+                value={employeeNumber}
+              />
+              <div className="employee-name-fields">
+                <span>
+                  <label htmlFor="employee-first-name">First name</label>
+                  <input
+                    autoComplete="given-name"
+                    id="employee-first-name"
+                    onChange={(event) => setEmployeeFirstName(event.target.value)}
+                    required
+                    value={employeeFirstName}
+                  />
+                </span>
+                <span>
+                  <label htmlFor="employee-last-name">Last name</label>
+                  <input
+                    autoComplete="family-name"
+                    id="employee-last-name"
+                    onChange={(event) => setEmployeeLastName(event.target.value)}
+                    required
+                    value={employeeLastName}
+                  />
+                </span>
+              </div>
+              <label htmlFor="employee-email">Email address</label>
+              <input
+                autoComplete="email"
+                id="employee-email"
+                onChange={(event) => setEmployeeEmail(event.target.value)}
+                required
+                type="email"
+                value={employeeEmail}
+              />
+              <label htmlFor="employee-phone">Phone <span>Optional</span></label>
+              <input
+                autoComplete="tel"
+                id="employee-phone"
+                onChange={(event) => setEmployeePhone(event.target.value)}
+                type="tel"
+                value={employeePhone}
+              />
+              {employeeFeedback && (
+                <p className={`setup-feedback ${employeeFeedback.kind}`} role="alert">
+                  {employeeFeedback.message}
+                </p>
+              )}
+              <div className="employee-form-actions">
+                <button
+                  className="employee-cancel-button"
+                  disabled={isSavingEmployee}
+                  onClick={() => setShowEmployeeForm(false)}
+                  type="button"
+                >
+                  Cancel
+                </button>
+                <button className="dashboard-primary-button" disabled={isSavingEmployee} type="submit">
+                  {isSavingEmployee ? 'Adding employee…' : 'Add employee'}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+    </main>
+  )
+}
+
 type WorkplacePin = {
   latitude: number
   longitude: number
@@ -631,7 +1321,11 @@ type ManagerOnboardingProps = {
   userId: string
   onSignOut: () => void
   signingOut: boolean
-  onComplete: (workplaceName: string) => void
+  onComplete: (workplace: {
+    id: string
+    name: string
+    timeZone: string
+  }) => void
 }
 
 function ManagerOnboarding({
@@ -741,11 +1435,15 @@ function ManagerOnboarding({
           longitude: pin.longitude,
           attendance_radius_meters: radiusMeters,
         })
-        .select('name')
+        .select('id, name, time_zone')
         .single()
 
       if (error) throw error
-      onComplete(data.name)
+      onComplete({
+        id: data.id,
+        name: data.name,
+        timeZone: data.time_zone,
+      })
     } catch (error) {
       setFormFeedback({
         kind: 'error',
