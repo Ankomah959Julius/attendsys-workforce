@@ -1,10 +1,19 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import type { Session } from '@supabase/supabase-js'
 import appIcon from './assets/icon-192.png'
 import { supabase } from './lib/supabase'
 import './App.css'
 
 type AuthMode = 'signin' | 'signup' | 'reset' | 'update-password'
 type Feedback = { kind: 'success' | 'error'; message: string } | null
+type AuthDestination =
+  | { status: 'checking' }
+  | { status: 'signed-out' }
+  | { status: 'manager-setup'; email: string; userId: string }
+  | { status: 'manager-dashboard'; email: string; workplaceName: string }
+  | { status: 'employee'; email: string; workplaceName: string }
+  | { status: 'error'; message: string }
+
 const currentYear = new Date().getFullYear()
 
 const benefits = [
@@ -13,28 +22,267 @@ const benefits = [
   'Set a workplace attendance boundary',
 ]
 
+async function resolveAuthDestination(user: {
+  id: string
+  email?: string | null
+}): Promise<AuthDestination> {
+  if (!supabase) {
+    return { status: 'signed-out' }
+  }
+
+  const { data: managedWorkplace, error: workplaceError } = await supabase
+    .from('workplaces')
+    .select('name')
+    .eq('manager_user_id', user.id)
+    .maybeSingle()
+
+  if (workplaceError) throw workplaceError
+
+  if (managedWorkplace) {
+    return {
+      status: 'manager-dashboard',
+      email: user.email ?? '',
+      workplaceName: managedWorkplace.name,
+    }
+  }
+
+  const { data: employee, error: employeeError } = await supabase
+    .from('employees')
+    .select('workplace_id')
+    .eq('auth_user_id', user.id)
+    .maybeSingle()
+
+  if (employeeError) throw employeeError
+
+  let employeeWorkplaceId = employee?.workplace_id
+
+  if (!employeeWorkplaceId) {
+    const { data: linkedEmployeeId, error: linkError } =
+      await supabase.rpc('link_employee_account')
+
+    if (linkError?.code === 'P0002') {
+      return {
+        status: 'manager-setup',
+        email: user.email ?? '',
+        userId: user.id,
+      }
+    }
+
+    if (linkError) throw linkError
+
+    const { data: linkedEmployee, error: linkedEmployeeError } = await supabase
+      .from('employees')
+      .select('workplace_id')
+      .eq('id', linkedEmployeeId)
+      .maybeSingle()
+
+    if (linkedEmployeeError) throw linkedEmployeeError
+    employeeWorkplaceId = linkedEmployee?.workplace_id
+  }
+
+  if (!employeeWorkplaceId) {
+    return {
+      status: 'error',
+      message: 'Your account is not linked to a workplace yet. Ask your manager to check your employee record.',
+    }
+  }
+
+  const { data: employeeWorkplace, error: employeeWorkplaceError } =
+    await supabase
+      .from('workplaces')
+      .select('name')
+      .eq('id', employeeWorkplaceId)
+      .maybeSingle()
+
+  if (employeeWorkplaceError) throw employeeWorkplaceError
+
+  return {
+    status: 'employee',
+    email: user.email ?? '',
+    workplaceName: employeeWorkplace?.name ?? 'Your workplace',
+  }
+}
+
 function App() {
   const [mode, setMode] = useState<AuthMode>('signin')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [feedback, setFeedback] = useState<Feedback>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [destination, setDestination] = useState<AuthDestination>({
+    status: supabase ? 'checking' : 'signed-out',
+  })
+  const [isSigningOut, setIsSigningOut] = useState(false)
+  const authResolutionId = useRef(0)
+  const isPasswordRecovery = useRef(false)
 
   useEffect(() => {
     if (!supabase) return
 
+    let active = true
+
+    async function syncSession(session: Session | null) {
+      const resolutionId = ++authResolutionId.current
+
+      if (!session) {
+        isPasswordRecovery.current = false
+        setDestination({ status: 'signed-out' })
+        return
+      }
+
+      if (isPasswordRecovery.current) {
+        setDestination({ status: 'signed-out' })
+        return
+      }
+
+      setDestination({ status: 'checking' })
+
+      try {
+        const nextDestination = await resolveAuthDestination(session.user)
+        if (active && resolutionId === authResolutionId.current) {
+          setDestination(nextDestination)
+        }
+      } catch (error) {
+        if (active && resolutionId === authResolutionId.current) {
+          setDestination({
+            status: 'error',
+            message:
+              error instanceof Error
+                ? error.message
+                : 'We could not load your workspace. Please try again.',
+          })
+        }
+      }
+    }
+
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((event: string) => {
+    } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'PASSWORD_RECOVERY') {
+        isPasswordRecovery.current = true
         setMode('update-password')
         setPassword('')
         setFeedback(null)
+        setDestination({ status: 'signed-out' })
+        return
       }
+
+      window.setTimeout(() => {
+        void syncSession(session)
+      }, 0)
     })
 
-    return () => subscription.unsubscribe()
+    void supabase.auth
+      .getSession()
+      .then(({ data, error }) => {
+        if (error) throw error
+        void syncSession(data.session)
+      })
+      .catch((error: unknown) => {
+        if (active && authResolutionId.current === 0) {
+          setDestination({
+            status: 'error',
+            message:
+              error instanceof Error
+                ? error.message
+                : 'We could not restore your sign-in session.',
+          })
+        }
+      })
+
+    return () => {
+      active = false
+      subscription.unsubscribe()
+    }
   }, [])
+
+  async function handleSignOut() {
+    if (!supabase) return
+
+    setIsSigningOut(true)
+    try {
+      const { error } = await supabase.auth.signOut()
+      if (error) throw error
+
+      setMode('signin')
+      setFeedback(null)
+      setDestination({ status: 'signed-out' })
+    } catch (error) {
+      setDestination({
+        status: 'error',
+        message:
+          error instanceof Error ? error.message : 'We could not sign you out.',
+      })
+    } finally {
+      setIsSigningOut(false)
+    }
+  }
+
+  if (destination.status === 'checking') {
+    return (
+      <RouteScreen
+        eyebrow="LOADING"
+        title="Loading your workspace"
+        description="Checking your sign-in and workplace access."
+      />
+    )
+  }
+
+  if (destination.status === 'manager-setup') {
+    return (
+      <ManagerOnboarding
+        email={destination.email}
+        userId={destination.userId}
+        onSignOut={handleSignOut}
+        signingOut={isSigningOut}
+        onComplete={(workplaceName) =>
+          setDestination({
+            status: 'manager-dashboard',
+            email: destination.email,
+            workplaceName,
+          })
+        }
+      />
+    )
+  }
+
+  if (destination.status === 'manager-dashboard') {
+    return (
+      <RouteScreen
+        email={destination.email}
+        onSignOut={handleSignOut}
+        signingOut={isSigningOut}
+        eyebrow="MANAGER WORKSPACE"
+        title={`Welcome to ${destination.workplaceName}`}
+        description="Your workplace is set up. The attendance dashboard is the next part we’re building."
+      />
+    )
+  }
+
+  if (destination.status === 'employee') {
+    return (
+      <RouteScreen
+        email={destination.email}
+        onSignOut={handleSignOut}
+        signingOut={isSigningOut}
+        eyebrow="EMPLOYEE ACCESS"
+        title={destination.workplaceName}
+        description="Your account is linked to this workplace. Employee attendance screens are coming next."
+      />
+    )
+  }
+
+  if (destination.status === 'error') {
+    return (
+      <RouteScreen
+        onSignOut={handleSignOut}
+        signingOut={isSigningOut}
+        eyebrow="WORKSPACE ACCESS"
+        title="We couldn’t load your workspace"
+        description={destination.message}
+      />
+    )
+  }
 
   function changeMode(nextMode: AuthMode) {
     setMode(nextMode)
@@ -99,9 +347,13 @@ function App() {
           message: 'If an account exists for that email, a reset link is on its way.',
         })
       } else {
+        isPasswordRecovery.current = false
         const { error } = await supabase.auth.updateUser({ password })
 
-        if (error) throw error
+        if (error) {
+          isPasswordRecovery.current = true
+          throw error
+        }
 
         setMode('signin')
         setPassword('')
@@ -364,6 +616,395 @@ function App() {
           <span><i /> Your attendance data stays protected</span>
         </div>
       </section>
+    </main>
+  )
+}
+
+type WorkplacePin = {
+  latitude: number
+  longitude: number
+  accuracy: number
+}
+
+type ManagerOnboardingProps = {
+  email: string
+  userId: string
+  onSignOut: () => void
+  signingOut: boolean
+  onComplete: (workplaceName: string) => void
+}
+
+function ManagerOnboarding({
+  email,
+  userId,
+  onSignOut,
+  signingOut,
+  onComplete,
+}: ManagerOnboardingProps) {
+  const [showForm, setShowForm] = useState(false)
+  const [name, setName] = useState('')
+  const [address, setAddress] = useState('')
+  const [radius, setRadius] = useState('')
+  const [pin, setPin] = useState<WorkplacePin | null>(null)
+  const [locationNotice, setLocationNotice] = useState<Feedback>(null)
+  const [formFeedback, setFormFeedback] = useState<Feedback>(null)
+  const [isLocating, setIsLocating] = useState(false)
+  const [isSaving, setIsSaving] = useState(false)
+
+  function captureWorkplaceLocation() {
+    setLocationNotice(null)
+
+    if (!navigator.geolocation) {
+      setLocationNotice({
+        kind: 'error',
+        message: 'Location is not available in this browser.',
+      })
+      return
+    }
+
+    setIsLocating(true)
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        setPin({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          accuracy: coords.accuracy,
+        })
+        setLocationNotice({
+          kind: 'success',
+          message: `Location captured. GPS accuracy is about ${Math.round(coords.accuracy)} meters.`,
+        })
+        setIsLocating(false)
+      },
+      (error) => {
+        const message =
+          error.code === error.PERMISSION_DENIED
+            ? 'Location permission was denied. Allow location access in your browser and try again.'
+            : error.code === error.TIMEOUT
+              ? 'We could not get a location in time. Move to an area with a clearer GPS signal and try again.'
+              : 'We could not get your location. Check your device location settings and try again.'
+
+        setLocationNotice({ kind: 'error', message })
+        setIsLocating(false)
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
+    )
+  }
+
+  async function saveWorkplace(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setFormFeedback(null)
+
+    const cleanName = name.trim()
+    const radiusMeters = Number(radius)
+
+    if (!cleanName) {
+      setFormFeedback({ kind: 'error', message: 'Enter a workplace name.' })
+      return
+    }
+
+    if (!pin) {
+      setFormFeedback({
+        kind: 'error',
+        message: 'Capture the workplace location before continuing.',
+      })
+      return
+    }
+
+    if (!Number.isSafeInteger(radiusMeters) || radiusMeters < 1) {
+      setFormFeedback({
+        kind: 'error',
+        message: 'Enter a whole-number attendance radius of at least 1 meter.',
+      })
+      return
+    }
+
+    if (!supabase) {
+      setFormFeedback({
+        kind: 'error',
+        message: 'Supabase is not configured. Check the local environment settings.',
+      })
+      return
+    }
+
+    setIsSaving(true)
+
+    try {
+      const { data, error } = await supabase
+        .from('workplaces')
+        .insert({
+          manager_user_id: userId,
+          name: cleanName,
+          address: address.trim() || null,
+          time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+          latitude: pin.latitude,
+          longitude: pin.longitude,
+          attendance_radius_meters: radiusMeters,
+        })
+        .select('name')
+        .single()
+
+      if (error) throw error
+      onComplete(data.name)
+    } catch (error) {
+      setFormFeedback({
+        kind: 'error',
+        message:
+          error instanceof Error
+            ? error.message
+            : 'We could not save your workplace. Please try again.',
+      })
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  return (
+    <main className="onboarding-page">
+      <header className="route-header">
+        <a className="brand" href="/" aria-label="AttendSys home">
+          <span className="brand-mark">
+            <img src={appIcon} alt="" />
+          </span>
+          <span className="brand-name">Attend<span>Sys</span></span>
+        </a>
+        <div className="route-account">
+          <span>{email}</span>
+          <button disabled={signingOut} onClick={onSignOut} type="button">
+            {signingOut ? 'Signing out…' : 'Sign out'}
+          </button>
+        </div>
+      </header>
+
+      {showForm ? (
+        <section className="workplace-form-card">
+          <button
+            className="back-link"
+            onClick={() => {
+              setShowForm(false)
+              setFormFeedback(null)
+            }}
+            type="button"
+          >
+            <span aria-hidden="true">←</span> Back
+          </button>
+          <span className="route-eyebrow"><i /> WORKPLACE SETUP</span>
+          <h1>Tell us about your workplace</h1>
+          <p className="setup-description">
+            Set its location and choose how close employees need to be to mark attendance.
+          </p>
+
+          <form className="workplace-form" onSubmit={saveWorkplace}>
+            <label htmlFor="workplace-name">Workplace name</label>
+            <input
+              autoComplete="organization"
+              id="workplace-name"
+              maxLength={120}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="e.g. Main Office"
+              required
+              value={name}
+            />
+
+            <label htmlFor="workplace-address">Address <span>Optional</span></label>
+            <input
+              autoComplete="street-address"
+              id="workplace-address"
+              maxLength={240}
+              onChange={(event) => setAddress(event.target.value)}
+              placeholder="Street, city, or a helpful description"
+              value={address}
+            />
+
+            <div className="location-field-heading">
+              <label>Workplace location</label>
+              <span>Used to verify attendance distance</span>
+            </div>
+            <button
+              className={`location-button${pin ? ' captured' : ''}`}
+              disabled={isLocating}
+              onClick={captureWorkplaceLocation}
+              type="button"
+            >
+              <span className="location-button-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20">
+                  <path d="M16 8.3c0 4.2-6 9-6 9s-6-4.8-6-9a6 6 0 1 1 12 0Z" />
+                  <circle cx="10" cy="8" r="2" />
+                </svg>
+              </span>
+              <span>
+                <strong>{isLocating ? 'Getting your location…' : pin ? 'Update workplace pin' : 'Use my current location'}</strong>
+                <small>
+                  {pin
+                    ? `${pin.latitude.toFixed(6)}, ${pin.longitude.toFixed(6)}`
+                    : 'Allow browser location access to place the pin'}
+                </small>
+              </span>
+              {!isLocating && <span className="location-action">{pin ? 'Update' : 'Capture'}</span>}
+            </button>
+            {locationNotice && (
+              <p className={`setup-feedback ${locationNotice.kind}`} role="status">
+                {locationNotice.message}
+              </p>
+            )}
+
+            <label htmlFor="attendance-radius">
+              Attendance radius <span>meters</span>
+            </label>
+            <input
+              id="attendance-radius"
+              inputMode="numeric"
+              min="1"
+              onChange={(event) => setRadius(event.target.value)}
+              placeholder="Enter allowed distance in meters"
+              required
+              step="1"
+              type="number"
+              value={radius}
+            />
+            <p className="field-help">
+              Employees can check in or out within this distance of your workplace pin. You can change it later.
+            </p>
+
+            {formFeedback && (
+              <p className={`setup-feedback ${formFeedback.kind}`} role="status">
+                {formFeedback.message}
+              </p>
+            )}
+
+            <button className="submit-button setup-submit" disabled={isSaving} type="submit">
+              {isSaving ? 'Saving workplace…' : 'Save and continue'}
+            </button>
+          </form>
+        </section>
+      ) : (
+        <section className="onboarding-empty">
+          <div className="empty-illustration" aria-hidden="true">
+            <div className="illustration-grid" />
+            <div className="illustration-pin">
+              <img src={appIcon} alt="" />
+            </div>
+            <div className="illustration-row illustration-row-top">
+              <span className="illustration-row-icon">1</span>
+              <span className="illustration-row-line" />
+              <span className="illustration-row-dot" />
+            </div>
+            <div className="illustration-row illustration-row-middle">
+              <span className="illustration-row-icon">2</span>
+              <span className="illustration-row-line" />
+              <span className="illustration-row-dot" />
+            </div>
+            <div className="illustration-row illustration-row-bottom">
+              <span className="illustration-row-icon">3</span>
+              <span className="illustration-row-line" />
+              <span className="illustration-row-dot" />
+            </div>
+          </div>
+          <span className="empty-eyebrow">YOUR WORKPLACE STARTS HERE</span>
+          <h1>Set up your workplace</h1>
+          <p>
+            Add your workplace location and choose the distance employees can be
+            from it when they mark attendance.
+          </p>
+          <button
+            className="empty-cta"
+            onClick={() => setShowForm(true)}
+            type="button"
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M10 4v12M4 10h12" />
+            </svg>
+            Set up workplace
+          </button>
+          <span className="empty-footnote">
+            You can update your workplace details and attendance radius later.
+          </span>
+        </section>
+      )}
+
+      <footer className="route-footer">
+        <span>© {currentYear} AttendSys</span>
+        <span>Workforce, in sync</span>
+      </footer>
+    </main>
+  )
+}
+
+type RouteScreenProps = {
+  email?: string
+  onSignOut?: () => void
+  signingOut?: boolean
+  eyebrow: string
+  title: string
+  description: string
+}
+
+function RouteScreen({
+  email,
+  onSignOut,
+  signingOut = false,
+  eyebrow,
+  title,
+  description,
+}: RouteScreenProps) {
+  const isLoading = eyebrow === 'LOADING'
+  const isManagerSetup = eyebrow === 'MANAGER SETUP'
+
+  return (
+    <main className="route-page">
+      <header className="route-header">
+        <a className="brand" href="/" aria-label="AttendSys home">
+          <span className="brand-mark">
+            <img src={appIcon} alt="" />
+          </span>
+          <span className="brand-name">Attend<span>Sys</span></span>
+        </a>
+        {email && (
+          <div className="route-account">
+            <span>{email}</span>
+            <button disabled={signingOut} onClick={onSignOut} type="button">
+              {signingOut ? 'Signing out…' : 'Sign out'}
+            </button>
+          </div>
+        )}
+      </header>
+
+      <section className="route-card" aria-live="polite">
+        {isLoading ? (
+          <span className="route-loader" aria-hidden="true" />
+        ) : (
+          <span className="route-eyebrow">
+            <i />
+            {eyebrow}
+          </span>
+        )}
+        <h1>{title}</h1>
+        <p>{description}</p>
+        {isManagerSetup && (
+          <div className="setup-next">
+            <span className="setup-pin" aria-hidden="true">
+              <svg viewBox="0 0 20 20">
+                <path d="M16 8.3c0 4.2-6 9-6 9s-6-4.8-6-9a6 6 0 1 1 12 0Z" />
+                <circle cx="10" cy="8" r="2" />
+              </svg>
+            </span>
+            <span>
+              <strong>Next: workplace details</strong>
+              <small>Add a workplace name, pin its location, and choose the check-in radius.</small>
+            </span>
+          </div>
+        )}
+        {!isLoading && !email && onSignOut && (
+          <button className="route-signout" disabled={signingOut} onClick={onSignOut} type="button">
+            {signingOut ? 'Signing out…' : 'Sign out'}
+          </button>
+        )}
+      </section>
+
+      <footer className="route-footer">
+        <span>© {currentYear} AttendSys</span>
+        <span>Workforce, in sync</span>
+      </footer>
     </main>
   )
 }
